@@ -15,7 +15,7 @@
 #define USER_PAGE_SIZE PAGING_USER_PAGE_SIZE
 #define USER_CODE_MAX_PAGES PAGING_USER_CODE_PAGE_COUNT
 #define USER_CODE_MAX_SIZE (USER_CODE_MAX_PAGES * USER_PAGE_SIZE)
-#define USER_IDENTITY_LIMIT 0x01000000u
+#define USER_IDENTITY_LIMIT 0x04000000u
 #define USER_CODE_VIRTUAL 0x80000000u
 #define USER_STACK_VIRTUAL \
     (USER_CODE_VIRTUAL + USER_CODE_MAX_PAGES * USER_PAGE_SIZE)
@@ -55,6 +55,7 @@ static volatile uint32_t executable_present_count;
 static volatile uint32_t executable_diagnostic;
 static char executable_diagnostic_text[96];
 static char executable_http_response[TEF_HTTP_RESPONSE_MAX];
+static uint32_t executable_code_frames[USER_CODE_MAX_PAGES];
 
 static void copy_program(uint8_t *destination, const uint8_t *start,
                          const uint8_t *end)
@@ -380,21 +381,20 @@ int user_mode_execute(const uint8_t *binary, uint32_t binary_size,
         return 0;
     }
 
-    uint32_t code_frames[USER_CODE_MAX_PAGES];
     uint32_t code_page_count =
         (binary_size + USER_PAGE_SIZE - 1u) / USER_PAGE_SIZE;
     uint32_t allocated_code_frames = 0u;
     for (; allocated_code_frames < code_page_count;
          ++allocated_code_frames) {
-        code_frames[allocated_code_frames] =
+        executable_code_frames[allocated_code_frames] =
             frame_allocate_below(USER_IDENTITY_LIMIT);
-        if (code_frames[allocated_code_frames] == FRAME_INVALID) {
+        if (executable_code_frames[allocated_code_frames] == FRAME_INVALID) {
             break;
         }
     }
     if (allocated_code_frames != code_page_count) {
         for (uint32_t index = 0u; index < allocated_code_frames; ++index) {
-            (void)frame_free(code_frames[index]);
+            (void)frame_free(executable_code_frames[index]);
         }
         return 0;
     }
@@ -402,7 +402,7 @@ int user_mode_execute(const uint8_t *binary, uint32_t binary_size,
     uint32_t stack_frame = frame_allocate_below(USER_IDENTITY_LIMIT);
     if (stack_frame == FRAME_INVALID) {
         for (uint32_t index = 0u; index < code_page_count; ++index) {
-            (void)frame_free(code_frames[index]);
+            (void)frame_free(executable_code_frames[index]);
         }
         return 0;
     }
@@ -410,7 +410,7 @@ int user_mode_execute(const uint8_t *binary, uint32_t binary_size,
     uint32_t mapped_code_pages = 0u;
     for (; mapped_code_pages < code_page_count; ++mapped_code_pages) {
         uint8_t *code =
-            (uint8_t *)(uintptr_t)code_frames[mapped_code_pages];
+            (uint8_t *)(uintptr_t)executable_code_frames[mapped_code_pages];
         uint32_t binary_offset = mapped_code_pages * USER_PAGE_SIZE;
         for (uint32_t index = 0u; index < USER_PAGE_SIZE; ++index) {
             uint32_t source_index = binary_offset + index;
@@ -419,7 +419,7 @@ int user_mode_execute(const uint8_t *binary, uint32_t binary_size,
         }
         if (!paging_map_user_page(
                 USER_CODE_VIRTUAL + binary_offset,
-                code_frames[mapped_code_pages], 1)) {
+                executable_code_frames[mapped_code_pages], 1)) {
             break;
         }
     }
@@ -430,7 +430,7 @@ int user_mode_execute(const uint8_t *binary, uint32_t binary_size,
         }
         (void)frame_free(stack_frame);
         for (uint32_t index = 0u; index < code_page_count; ++index) {
-            (void)frame_free(code_frames[index]);
+            (void)frame_free(executable_code_frames[index]);
         }
         return 0;
     }
@@ -441,7 +441,7 @@ int user_mode_execute(const uint8_t *binary, uint32_t binary_size,
         }
         (void)frame_free(stack_frame);
         for (uint32_t index = 0u; index < code_page_count; ++index) {
-            (void)frame_free(code_frames[index]);
+            (void)frame_free(executable_code_frames[index]);
         }
         return 0;
     }
@@ -477,7 +477,7 @@ int user_mode_execute(const uint8_t *binary, uint32_t binary_size,
     int stack_unmapped = paging_unmap_user_page(USER_STACK_VIRTUAL);
     int code_released = 1;
     for (uint32_t index = 0u; index < code_page_count; ++index) {
-        if (!frame_free(code_frames[index])) {
+        if (!frame_free(executable_code_frames[index])) {
             code_released = 0;
         }
     }

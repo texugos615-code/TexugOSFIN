@@ -44,7 +44,7 @@ taskbar clock also uses the hardware clock.
 ### Texug Executable Format (TEF)
 
 `.tef` packages contain a `TEF\0` signature, version 1, an ASCII app name, an
-8x8 one-bit logo, and a flat 32-bit x86 binary of up to 64 KiB. The entry
+8x8 one-bit logo, and a flat 32-bit x86 binary of up to 10 MiB. The entry
 offset selects its first instruction. Header field 20 selects terminal mode
 (0) or graphical mode (1). Applications run in ring 3 with up to 16 4 KiB
 code/data/BSS pages and a separate 4 KiB stack. `int 0x80` syscall 2 exits

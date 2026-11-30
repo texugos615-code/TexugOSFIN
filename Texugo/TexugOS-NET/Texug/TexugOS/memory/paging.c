@@ -4,7 +4,7 @@
 
 #define PAGE_SIZE PAGING_USER_PAGE_SIZE
 #define PAGE_ENTRIES 1024u
-#define IDENTITY_TABLES 4u
+#define IDENTITY_TABLES 16u
 #define MMIO_TABLES 8u
 #define MMIO_TABLE_BASE IDENTITY_TABLES
 #define TOTAL_TABLES (IDENTITY_TABLES + MMIO_TABLES)
@@ -17,12 +17,14 @@
 #define IDENTITY_MAP_SIZE (IDENTITY_TABLES * PAGE_ENTRIES * PAGE_SIZE)
 #define USER_VIRTUAL_BASE 0x80000000u
 #define USER_DIRECTORY (USER_VIRTUAL_BASE >> 22)
+#define USER_PAGE_TABLE_COUNT \
+    ((USER_PAGE_COUNT + PAGE_ENTRIES - 1u) / PAGE_ENTRIES)
 
 static uint32_t page_directory[PAGE_ENTRIES] __attribute__((aligned(PAGE_SIZE)));
 static uint32_t page_tables[TOTAL_TABLES][PAGE_ENTRIES]
     __attribute__((aligned(PAGE_SIZE)));
 static uint32_t mmio_directories[MMIO_TABLES];
-static uint32_t user_page_table[PAGE_ENTRIES]
+static uint32_t user_page_tables[USER_PAGE_TABLE_COUNT][PAGE_ENTRIES]
     __attribute__((aligned(PAGE_SIZE)));
 
 void paging_initialize(void)
@@ -45,8 +47,10 @@ void paging_initialize(void)
         for (uint32_t page = 0u; page < PAGE_ENTRIES; ++page) {
             page_tables[table][page] = 0u;
         }
+    }
+    for (uint32_t table = 0u; table < USER_PAGE_TABLE_COUNT; ++table) {
         for (uint32_t page = 0u; page < PAGE_ENTRIES; ++page) {
-            user_page_table[page] = 0u;
+            user_page_tables[table][page] = 0u;
         }
     }
     uint32_t directory_address = (uint32_t)(uintptr_t)page_directory;
@@ -191,15 +195,18 @@ int paging_map_user_page(uint32_t address, uint32_t physical_address,
         (physical_address & (PAGE_SIZE - 1u)) != 0u) {
         return 0;
     }
-    uint32_t table_index = (address - USER_VIRTUAL_BASE) / PAGE_SIZE;
+    uint32_t relative_page = (address - USER_VIRTUAL_BASE) / PAGE_SIZE;
+    uint32_t table_number = relative_page / PAGE_ENTRIES;
+    uint32_t table_index = relative_page % PAGE_ENTRIES;
+    uint32_t directory_index = USER_DIRECTORY + table_number;
     uint32_t flags = PAGE_PRESENT_WRITE | PAGE_USER;
     if (!writable) {
         flags &= ~0x002u;
     }
-    page_directory[USER_DIRECTORY] =
-        (uint32_t)(uintptr_t)user_page_table |
+    page_directory[directory_index] =
+        (uint32_t)(uintptr_t)user_page_tables[table_number] |
         PAGE_PRESENT_WRITE | PAGE_USER;
-    user_page_table[table_index] = physical_address | flags;
+    user_page_tables[table_number][table_index] = physical_address | flags;
     uint32_t directory_address = (uint32_t)(uintptr_t)page_directory;
     __asm__ volatile ("movl %0, %%cr3" : : "r"(directory_address) : "memory");
     return 1;
@@ -212,17 +219,20 @@ int paging_unmap_user_page(uint32_t address)
         (address & (PAGE_SIZE - 1u)) != 0u) {
         return 0;
     }
-    uint32_t table_index = (address - USER_VIRTUAL_BASE) / PAGE_SIZE;
-    user_page_table[table_index] = 0u;
+    uint32_t relative_page = (address - USER_VIRTUAL_BASE) / PAGE_SIZE;
+    uint32_t table_number = relative_page / PAGE_ENTRIES;
+    uint32_t table_index = relative_page % PAGE_ENTRIES;
+    uint32_t directory_index = USER_DIRECTORY + table_number;
+    user_page_tables[table_number][table_index] = 0u;
     int has_user_page = 0;
     for (uint32_t index = 0u; index < PAGE_ENTRIES; ++index) {
-        if ((user_page_table[index] & PAGE_USER) != 0u) {
+        if ((user_page_tables[table_number][index] & PAGE_USER) != 0u) {
             has_user_page = 1;
             break;
         }
     }
     if (!has_user_page) {
-        page_directory[USER_DIRECTORY] = 0u;
+        page_directory[directory_index] = 0u;
     }
     uint32_t directory_address = (uint32_t)(uintptr_t)page_directory;
     __asm__ volatile ("movl %0, %%cr3" : : "r"(directory_address) : "memory");

@@ -69,6 +69,8 @@ $(BUILD)/%.o: kernel/%.c | $(BUILD)
 
 $(BUILD)/user_mode.o: CFLAGS += -Os
 
+$(BUILD)/kernel.o: CFLAGS += -Os
+
 $(BUILD)/paging.o: memory/paging.c | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 

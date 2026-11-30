@@ -63,12 +63,12 @@ class TefPackagerTests(unittest.TestCase):
                 1,
             )
 
-    def test_accepts_binary_at_64_kib_limit(self):
+    def test_accepts_binary_at_10_mib_limit(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             temporary = pathlib.Path(temporary_directory)
             binary = temporary / "program.bin"
             output = temporary / "program.tef"
-            binary.write_bytes(b"\x90" * 65536)
+            binary.write_bytes(b"\x90" * (10 * 1024 * 1024))
             subprocess.run(
                 [
                     sys.executable,
@@ -85,15 +85,17 @@ class TefPackagerTests(unittest.TestCase):
                 text=True,
             )
             package = output.read_bytes()
-            self.assertEqual(int.from_bytes(package[12:16], "little"), 65536)
-            self.assertEqual(len(package), 24 + 5 + 8 + 65536)
+            self.assertEqual(
+                int.from_bytes(package[12:16], "little"), 10 * 1024 * 1024
+            )
+            self.assertEqual(len(package), 24 + 5 + 8 + 10 * 1024 * 1024)
 
-    def test_rejects_binary_above_64_kib_limit(self):
+    def test_rejects_binary_above_10_mib_limit(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             temporary = pathlib.Path(temporary_directory)
             binary = temporary / "program.bin"
             output = temporary / "program.tef"
-            binary.write_bytes(b"\x90" * 65537)
+            binary.write_bytes(b"\x90" * (10 * 1024 * 1024 + 1))
             result = subprocess.run(
                 [
                     sys.executable,
@@ -110,7 +112,7 @@ class TefPackagerTests(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn(b"1-65536 bytes", result.stderr)
+            self.assertIn(b"1-10485760 bytes", result.stderr)
             self.assertFalse(output.exists())
 
     def test_rejects_whitespace_in_icon(self):
