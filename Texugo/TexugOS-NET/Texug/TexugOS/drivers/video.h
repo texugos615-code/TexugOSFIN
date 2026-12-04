@@ -17,6 +17,17 @@ void video_clear(uint8_t color);
 void video_present(void);
 void video_fill_rect(int32_t x, int32_t y, uint32_t width, uint32_t height,
                      uint8_t color);
+void video_draw_indexed_bitmap(int32_t x, int32_t y, uint32_t width,
+                               uint32_t height, const uint8_t *pixels,
+                               uint32_t stride);
+void video_draw_indexed_bitmap_scaled(int32_t x, int32_t y,
+                                      uint32_t dest_width,
+                                      uint32_t dest_height,
+                                      const uint8_t *pixels,
+                                      uint32_t source_width,
+                                      uint32_t source_height,
+                                      uint32_t stride);
+uint8_t video_palette_index_rgb(uint8_t red, uint8_t green, uint8_t blue);
 void video_fill_circle(int32_t center_x, int32_t center_y, uint32_t radius,
                        uint8_t color);
 void video_draw_mouse_cursor(int32_t x, int32_t y);

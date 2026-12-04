@@ -59,15 +59,6 @@ static int call_bios(uint32_t operation)
     return result;
 }
 
-static uint64_t read_u64(volatile const uint8_t *bytes)
-{
-    uint64_t value = 0u;
-    for (uint32_t index = 0u; index < 8u; ++index) {
-        value |= (uint64_t)bytes[index] << (index * 8u);
-    }
-    return value;
-}
-
 static uint16_t read_u16(volatile const uint8_t *bytes)
 {
     return (uint16_t)bytes[0] | ((uint16_t)bytes[1] << 8);
@@ -81,11 +72,11 @@ static uint32_t read_u32(volatile const uint8_t *bytes)
 
 static int initialize_chs_geometry(void)
 {
-    if (!call_bios(BIOS_DISK_OPERATION_GEOMETRY)) {
+    if (*(volatile const uint8_t *)0x5414u == 0u) {
         return 0;
     }
 
-    volatile const uint8_t *geometry = (volatile const uint8_t *)0x5404u;
+    volatile const uint8_t *geometry = (volatile const uint8_t *)0x5410u;
     uint16_t cx = (uint16_t)geometry[0] | ((uint16_t)geometry[1] << 8);
     uint16_t dx = (uint16_t)geometry[2] | ((uint16_t)geometry[3] << 8);
     uint32_t maximum_cylinder =
@@ -100,6 +91,9 @@ static int initialize_chs_geometry(void)
     chs_heads = (uint16_t)heads;
     chs_sectors_per_track = (uint16_t)sectors_per_track;
     chs_max_cylinder = (uint16_t)maximum_cylinder;
+    uint64_t sectors = (uint64_t)heads * sectors_per_track *
+                       (maximum_cylinder + 1u);
+    total_sectors = sectors > UINT32_MAX ? UINT32_MAX : (uint32_t)sectors;
     return 1;
 }
 
@@ -109,71 +103,50 @@ int bios_disk_initialize(void)
     filesystem_cache = 0u;
     first_runtime_read_reported = 3u;
     runtime_chs_enabled = 0u;
-    volatile struct bios_disk_address_packet *packet =
-        (volatile struct bios_disk_address_packet *)BIOS_DISK_DAP_ADDRESS;
-    volatile uint8_t *parameters =
-        (volatile uint8_t *)BIOS_DISK_PARAMETERS_ADDRESS;
-    packet->size = sizeof(*packet);
-    packet->reserved = 0u;
-    packet->sector_count = 1u;
-    packet->buffer_offset = BIOS_DISK_BUFFER_ADDRESS;
-    packet->buffer_segment = 0u;
-    packet->lba = 0u;
-
-    console_write("Storage: BIOS EDD probe...\n");
-    if (!call_bios(BIOS_DISK_OPERATION_PROBE)) {
-        console_write("Storage: BIOS EDD probe failed\n");
-        return 0;
-    }
-
-    console_write("Storage: BIOS EDD probe passed; reading parameters...\n");
-    for (uint32_t index = 0u; index < 30u; ++index) {
-        parameters[index] = 0u;
-    }
-    *(volatile uint16_t *)parameters = 30u;
-    if (!call_bios(BIOS_DISK_OPERATION_PARAMETERS) ||
-        parameters[24] != 0x00u || parameters[25] != 0x02u) {
-        console_write("Storage: BIOS EDD parameters unavailable\n");
-        return 0;
-    }
-
-    uint64_t sectors = read_u64(&parameters[16]);
-    if (sectors == 0u) {
-        console_write("Storage: BIOS reported an empty disk\n");
-        return 0;
-    }
-    total_sectors = sectors > UINT32_MAX ? UINT32_MAX : (uint32_t)sectors;
-    console_write("Storage: BIOS EDD parameters accepted\n");
+    console_write("Storage: BIOS CHS initialization; skipping EDD probe...\n");
     chs_geometry_available = initialize_chs_geometry();
+    if (!chs_geometry_available || total_sectors == 0u) {
+        console_write("Storage: BIOS CHS geometry unavailable\n");
+        return 0;
+    }
+    runtime_chs_enabled = 1u;
+    console_write("Storage: BIOS CHS geometry accepted\n");
 
     volatile const uint8_t *mbr =
         (volatile const uint8_t *)BIOS_DISK_BOOT_SECTOR_ADDRESS;
     if (mbr[510] != 0x55u || mbr[511] != 0xaau) {
         console_write("Storage: cached MBR is invalid; FAT32 metadata "
-                      "will be read on demand.\n");
+                  "will be read on demand.\n");
         first_runtime_read_reported = 0u;
-        runtime_chs_enabled = chs_geometry_available;
         return 1;
     }
 
     cache_partition_start = 0u;
+    uint32_t partition_sectors = 0u;
     for (uint32_t index = 0u; index < BIOS_DISK_PARTITION_COUNT; ++index) {
         uint32_t entry = BIOS_DISK_PARTITION_TABLE_OFFSET + index * 16u;
         uint8_t type = mbr[entry + 4u];
         if (type == BIOS_DISK_PARTITION_FAT32 ||
             type == BIOS_DISK_PARTITION_FAT32_LBA) {
             cache_partition_start = read_u32(&mbr[entry + 8u]);
+            partition_sectors = read_u32(&mbr[entry + 12u]);
             break;
         }
     }
     if (cache_partition_start == 0u ||
         cache_partition_start >= total_sectors ||
+        partition_sectors == 0u ||
         !bios_disk_read_sector(cache_partition_start,
                                (uint8_t *)BIOS_DISK_VOLUME_BOOT_SECTOR_ADDRESS)) {
         console_write("Storage: could not cache FAT32 volume boot sector.\n");
         first_runtime_read_reported = 0u;
-        runtime_chs_enabled = chs_geometry_available;
         return 1;
+    }
+    /* CHS capacity may be rounded down; the MBR can describe the full image.
+     * transfer_sector still rejects cylinders beyond the BIOS geometry. */
+    if (partition_sectors <= UINT32_MAX - cache_partition_start &&
+        cache_partition_start + partition_sectors > total_sectors) {
+        total_sectors = cache_partition_start + partition_sectors;
     }
     filesystem_cache |= BIOS_DISK_CACHE_VOLUME_BOOT;
 
@@ -202,13 +175,8 @@ int bios_disk_initialize(void)
             }
         }
     }
-    console_write(chs_geometry_available
-                      ? "Storage: FAT32 boot metadata cached; runtime CHS "
-                        "enabled.\n"
-                      : "Storage: FAT32 boot metadata cached; runtime EDD "
-                        "enabled.\n");
+        console_write("Storage: FAT32 boot metadata cached; runtime CHS enabled.\n");
     first_runtime_read_reported = 0u;
-    runtime_chs_enabled = chs_geometry_available;
     return 1;
 }
 

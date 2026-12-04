@@ -123,6 +123,64 @@ uint32_t frame_allocate(void)
     return frame_allocate_below(MAX_PHYSICAL_ADDRESS);
 }
 
+static uint32_t allocate_contiguous_range(uint32_t first, uint32_t limit,
+                                          uint32_t page_count)
+{
+    uint32_t run_start = 0u;
+    uint32_t run_length = 0u;
+
+    for (uint32_t frame = first; frame < limit; ++frame) {
+        if (frame_is_used(frame) || !frame_is_managed(frame)) {
+            run_length = 0u;
+            continue;
+        }
+        if (run_length == 0u) {
+            run_start = frame;
+        }
+        ++run_length;
+        if (run_length == page_count) {
+            for (uint32_t offset = 0u; offset < page_count; ++offset) {
+                set_frame_used(run_start + offset, 1);
+            }
+            free_frames -= page_count;
+            search_start = run_start + page_count;
+            if (search_start >= MAX_FRAMES) {
+                search_start = RESERVED_FRAMES;
+            }
+            return run_start << PAGE_SHIFT;
+        }
+    }
+    return FRAME_INVALID;
+}
+
+uint32_t frame_allocate_contiguous(uint32_t page_count,
+                                   uint64_t address_limit)
+{
+    uint64_t limit64 = address_limit >> PAGE_SHIFT;
+    uint32_t limit;
+
+    if (page_count == 0u || free_frames < page_count) {
+        return FRAME_INVALID;
+    }
+    if (limit64 > MAX_FRAMES) {
+        limit64 = MAX_FRAMES;
+    }
+    limit = (uint32_t)limit64;
+    if (limit <= RESERVED_FRAMES || page_count > limit - RESERVED_FRAMES) {
+        return FRAME_INVALID;
+    }
+    if (search_start >= limit) {
+        search_start = RESERVED_FRAMES;
+    }
+
+    uint32_t address =
+        allocate_contiguous_range(search_start, limit, page_count);
+    if (address != FRAME_INVALID) {
+        return address;
+    }
+    return allocate_contiguous_range(RESERVED_FRAMES, search_start, page_count);
+}
+
 int frame_free(uint32_t physical_address)
 {
     if ((physical_address & (PAGE_SIZE - 1u)) != 0u ||

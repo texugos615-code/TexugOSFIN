@@ -26,7 +26,7 @@
 #define VGA_FRAMEBUFFER_BYTES (VIDEO_VBE_WIDTH * VIDEO_VBE_HEIGHT)
 #define VGA_PAGE_SIZE 4096u
 #define VGA_FRAME_COUNT (VGA_FRAMEBUFFER_BYTES / VGA_PAGE_SIZE + 1u)
-#define VGA_IDENTITY_LIMIT (16u * 1024u * 1024u)
+#define VGA_IDENTITY_LIMIT PAGING_IDENTITY_MAP_BYTES
 
 static const uint8_t mode13_sequencer[5] = {
     0x03, 0x01, 0x0f, 0x00, 0x0e,
@@ -71,6 +71,9 @@ static const uint8_t mode3_attribute[21] = {
 #define ICON_HOVER_LIGHTEN 26u
 
 static uint8_t text_blend_cache[16][256][TEXT_BLEND_LEVELS];
+static uint32_t rgb_cache_key[256];
+static uint8_t rgb_cache_value[256];
+static uint8_t rgb_cache_valid[256];
 static uint8_t cursor_grey_index[256];
 static uint8_t lighten_index[256];
 static uint8_t icon_hover_cache[GFX_ICON_COUNT]
@@ -119,7 +122,7 @@ static int allocate_framebuffer(uint32_t *frames)
 {
     uint32_t allocated = 0u;
     for (; allocated < VGA_FRAME_COUNT; ++allocated) {
-        uint32_t address = frame_allocate();
+        uint32_t address = frame_allocate_below(VGA_IDENTITY_LIMIT);
         if (address == FRAME_INVALID || address >= VGA_IDENTITY_LIMIT) {
             if (address != FRAME_INVALID) {
                 (void)frame_free(address);
@@ -223,6 +226,20 @@ static uint8_t palette_nearest(int32_t r, int32_t g, int32_t b)
         }
     }
     return best_index;
+}
+
+uint8_t video_palette_index_rgb(uint8_t red, uint8_t green, uint8_t blue)
+{
+    uint32_t key = ((uint32_t)red << 16) | ((uint32_t)green << 8) | blue;
+    uint32_t slot = (key * 2654435761u) >> 24;
+    if (rgb_cache_valid[slot] != 0u && rgb_cache_key[slot] == key) {
+        return rgb_cache_value[slot];
+    }
+    uint8_t color = palette_nearest(red, green, blue);
+    rgb_cache_key[slot] = key;
+    rgb_cache_value[slot] = color;
+    rgb_cache_valid[slot] = 1u;
+    return color;
 }
 
 static void prepare_blend_tables(void)
@@ -446,6 +463,75 @@ static void framebuffer_pixel(int32_t x, int32_t y, uint8_t color)
     }
 }
 
+/* Os aplicativos desenham em coordenadas logicas de 320x200. No modo VBE
+ * 640x480 isso vira x * 2 e y * 12 / 5. */
+struct device_rect {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+};
+
+static void logical_to_device(int32_t x, int32_t y, uint32_t width,
+                              uint32_t height, struct device_rect *rect)
+{
+    rect->left = x;
+    rect->top = y;
+    rect->right = x + (int32_t)width;
+    rect->bottom = y + (int32_t)height;
+    if (vbe_mode_active) {
+        rect->left *= 2;
+        rect->right *= 2;
+        rect->top = (rect->top * 12) / 5;
+        rect->bottom = (rect->bottom * 12) / 5;
+    }
+}
+
+void video_draw_indexed_bitmap(int32_t x, int32_t y, uint32_t width,
+                               uint32_t height, const uint8_t *pixels,
+                               uint32_t stride)
+{
+    if (pixels == 0 || stride < width) {
+        return;
+    }
+    for (uint32_t row = 0u; row < height; ++row) {
+        for (uint32_t column = 0u; column < width; ++column) {
+            framebuffer_pixel(x + (int32_t)column, y + (int32_t)row,
+                              pixels[row * stride + column]);
+        }
+    }
+}
+
+void video_draw_indexed_bitmap_scaled(int32_t x, int32_t y,
+                                      uint32_t dest_width,
+                                      uint32_t dest_height,
+                                      const uint8_t *pixels,
+                                      uint32_t source_width,
+                                      uint32_t source_height,
+                                      uint32_t stride)
+{
+    if (pixels == 0 || source_width == 0u || source_height == 0u ||
+        stride < source_width) {
+        return;
+    }
+    struct device_rect rect;
+    logical_to_device(x, y, dest_width, dest_height, &rect);
+    uint32_t device_width = (uint32_t)(rect.right - rect.left);
+    uint32_t device_height = (uint32_t)(rect.bottom - rect.top);
+    if (device_width == 0u || device_height == 0u) {
+        return;
+    }
+    for (uint32_t row = 0u; row < device_height; ++row) {
+        uint32_t source_y = row * source_height / device_height;
+        for (uint32_t column = 0u; column < device_width; ++column) {
+            uint32_t source_x = column * source_width / device_width;
+            framebuffer_pixel(rect.left + (int32_t)column,
+                              rect.top + (int32_t)row,
+                              pixels[source_y * stride + source_x]);
+        }
+    }
+}
+
 static uint8_t framebuffer_pixel_read(int32_t x, int32_t y)
 {
     uint32_t width = video_display_width();
@@ -493,33 +579,6 @@ static void framebuffer_fill_span(uint32_t index, uint32_t length,
         }
         index += span;
         length -= span;
-    }
-}
-
-/* ---- Geometria -------------------------------------------------------
- * Os aplicativos desenham em coordenadas logicas de 320x200. No modo VBE
- * 640x480 isso vira x * 2 e y * 12 / 5. Bordas e texto sao desenhados em
- * pixels reais do dispositivo, para ficarem sempre nitidos (1 px).
- */
-struct device_rect {
-    int32_t left;
-    int32_t top;
-    int32_t right;   /* exclusivo */
-    int32_t bottom;  /* exclusivo */
-};
-
-static void logical_to_device(int32_t x, int32_t y, uint32_t width,
-                              uint32_t height, struct device_rect *rect)
-{
-    rect->left = x;
-    rect->top = y;
-    rect->right = x + (int32_t)width;
-    rect->bottom = y + (int32_t)height;
-    if (vbe_mode_active) {
-        rect->left *= 2;
-        rect->right *= 2;
-        rect->top = (rect->top * 12) / 5;
-        rect->bottom = (rect->bottom * 12) / 5;
     }
 }
 

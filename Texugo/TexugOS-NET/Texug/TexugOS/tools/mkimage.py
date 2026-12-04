@@ -4,10 +4,11 @@ import struct
 import sys
 
 SECTOR_SIZE = 512
-BOOT_SECTORS = 512
+BOOT_SECTORS = 768
 TBS_LBA = BOOT_SECTORS + 1
 TBS_SECTORS = 32
 IMAGE_SECTORS = 131072
+MAX_WINVM_EXE_SIZE = 2 * 1024 * 1024
 PARTITION_START = 2048
 PARTITION_TYPE_FAT32_LBA = 0x0C
 FAT_RESERVED_SECTORS = 32
@@ -19,13 +20,16 @@ def main() -> None:
     if len(sys.argv) < 4:
         raise SystemExit(
             "usage: mkimage.py BOOT_SECTOR PAYLOAD OUTPUT "
-            "[--rtl8192se-firmware FILE] [--tef-file FILE]... [--tbs FILE]"
+            "[--rtl8192se-firmware FILE] [--exe-file FILE] "
+            "[--iwad-file FILE] [--tef-file FILE]... [--tbs FILE]"
         )
 
     boot_path, payload_path, output_path = map(pathlib.Path, sys.argv[1:4])
     boot = boot_path.read_bytes()
     payload = payload_path.read_bytes()
     firmware_path = None
+    exe_path = None
+    iwad_path = None
     tbs_path = None
     tef_paths = []
     options = sys.argv[4:]
@@ -39,12 +43,18 @@ def main() -> None:
             firmware_path = path
         elif option == "--tbs" and tbs_path is None:
             tbs_path = path
+        elif option == "--exe-file" and exe_path is None:
+            exe_path = path
+        elif option == "--iwad-file" and iwad_path is None:
+            iwad_path = path
         elif option == "--tef-file":
             tef_paths.append(path)
         else:
             raise SystemExit(f"unknown or duplicate image option: {option}")
         option_index += 2
     firmware = firmware_path.read_bytes() if firmware_path is not None else b""
+    winvm_exe = exe_path.read_bytes() if exe_path is not None else b""
+    iwad = iwad_path.read_bytes() if iwad_path is not None else b""
     tbs = tbs_path.read_bytes() if tbs_path is not None else b""
     tef_files = []
     for tef_path in tef_paths:
@@ -70,6 +80,34 @@ def main() -> None:
         raise SystemExit("RTL8192SE firmware must not exceed 90000 bytes")
     if firmware_path is not None and not firmware:
         raise SystemExit("RTL8192SE firmware file must not be empty")
+    if exe_path is not None:
+        if not winvm_exe or len(winvm_exe) > MAX_WINVM_EXE_SIZE:
+            raise SystemExit("WinVM executable must be between 1 byte and 2 MiB")
+        if (
+            len(winvm_exe) < 0x5C
+            or winvm_exe[:2] != b"MZ"
+            or struct.unpack_from("<I", winvm_exe, 0x3C)[0] > len(winvm_exe) - 26
+        ):
+            raise SystemExit("WinVM executable must be a valid PE32 x86 file")
+        pe_offset = struct.unpack_from("<I", winvm_exe, 0x3C)[0]
+        if (
+            winvm_exe[pe_offset : pe_offset + 4] != b"PE\0\0"
+            or struct.unpack_from("<H", winvm_exe, pe_offset + 4)[0] != 0x014C
+            or struct.unpack_from("<H", winvm_exe, pe_offset + 24)[0] != 0x010B
+        ):
+            raise SystemExit("WinVM executable must be a valid PE32 x86 file")
+    if iwad_path is not None:
+        if (
+            len(iwad) < 12
+            or iwad[:4] not in (b"IWAD", b"PWAD")
+        ):
+            raise SystemExit("Doom WAD must have an IWAD or PWAD header")
+        lump_count, directory_offset = struct.unpack_from("<II", iwad, 4)
+        if (
+            directory_offset > len(iwad)
+            or lump_count > (len(iwad) - directory_offset) // 16
+        ):
+            raise SystemExit("Doom WAD has an invalid lump directory")
     partition_sectors = IMAGE_SECTORS - PARTITION_START
     firmware_cluster_count = (
         (len(firmware) + SECTOR_SIZE - 1) // SECTOR_SIZE
@@ -78,7 +116,18 @@ def main() -> None:
         (len(tef_file) + SECTOR_SIZE - 1) // SECTOR_SIZE
         for _, tef_file in tef_files
     )
-    allocated_file_clusters = firmware_cluster_count + tef_cluster_count
+    exe_cluster_count = (
+        (len(winvm_exe) + SECTOR_SIZE - 1) // SECTOR_SIZE
+    )
+    iwad_cluster_count = (
+        (len(iwad) + SECTOR_SIZE - 1) // SECTOR_SIZE
+    )
+    allocated_file_clusters = (
+        firmware_cluster_count
+        + tef_cluster_count
+        + exe_cluster_count
+        + iwad_cluster_count
+    )
     fat_sectors = 1
     while True:
         cluster_count = (
@@ -160,6 +209,10 @@ def main() -> None:
     embedded_files = []
     if firmware:
         embedded_files.append((b"RTL8192 BIN", firmware))
+    if winvm_exe:
+        embedded_files.append((b"DOOM    EXE", winvm_exe))
+    if iwad:
+        embedded_files.append((b"DOOM1   WAD", iwad))
     for tef_path, tef_file in tef_files:
         stem = tef_path.stem.upper()
         stem = "".join(character if character.isalnum() else "_" for character in stem)

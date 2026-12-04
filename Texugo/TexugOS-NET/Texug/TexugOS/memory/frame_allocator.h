@@ -11,6 +11,8 @@ void frame_allocator_initialize(const volatile struct e820_entry *entries,
                                 uint32_t entry_count);
 uint32_t frame_allocate(void);
 uint32_t frame_allocate_below(uint64_t address_limit);
+uint32_t frame_allocate_contiguous(uint32_t page_count,
+                                   uint64_t address_limit);
 int frame_free(uint32_t physical_address);
 uint32_t frame_free_count(void);
 

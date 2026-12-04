@@ -7,6 +7,10 @@ XORRISO ?= xorriso
 BUILD := build
 RTL8192SE_FIRMWARE ?= $(wildcard $(BUILD)/rtl8192sefw.bin)
 RTL8192SE_FIRMWARE_ARG = $(if $(strip $(RTL8192SE_FIRMWARE)),--rtl8192se-firmware "$(RTL8192SE_FIRMWARE)")
+WINVM_EXE ?= $(wildcard $(BUILD)/DOOM.EXE)
+WINVM_EXE_ARG = $(if $(strip $(WINVM_EXE)),--exe-file "$(WINVM_EXE)")
+DOOM_WAD ?= $(wildcard DOOMWAD/DOOM1.WAD)
+DOOM_WAD_ARG = $(if $(strip $(DOOM_WAD)),--iwad-file "$(DOOM_WAD)")
 BIOS_DISK ?= 0
 # TBS (menu de boot): segundos de espera antes de iniciar a entrada padrao.
 # 0 = nao mostra o menu (Shift pressionado no boot o mostra).
@@ -16,14 +20,14 @@ TBS_DEFAULT ?= 0
 CFLAGS := -m32 -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding \
 	-fno-pie -fno-pic -fno-stack-protector -fno-builtin
 CPPFLAGS := -I$(BUILD) -Ikernel -Imemory -Idrivers -Ifilesystem -Ishell -Idesktop \
-	-Inetwork -Igames
+	-Inetwork -Igames -Iwinvm
 BIOS_DISK_CPPFLAGS = -DTEXUGOS_BIOS_DISK=$(BIOS_DISK)
 ASFLAGS := --32
 LDFLAGS := -m elf_i386 -nostdlib
 
 .DEFAULT_GOAL := all
 
-.PHONY: all clean hp-g42 iso test test-iso run run-iso FORCE
+.PHONY: all clean hp-g42 iso test test-iso test-frame-allocator test-winvm test-winvm-cpu test-winvm-gui run run-iso FORCE
 
 FORCE:
 
@@ -343,6 +347,50 @@ $(BUILD)/bios_disk_asm.o: drivers/bios_disk.S | $(BUILD)
 $(BUILD)/context_switch.o: kernel/context_switch.S | $(BUILD)
 	$(AS) $(ASFLAGS) -o $@ $<
 
+# WinVM: maquina virtual para executaveis Windows (.exe PE32). O kernel nao
+# linka libgcc, entao nada em winvm/ pode gerar chamadas a funcoes de runtime
+# (por isso -fno-tree-loop-distribute-patterns e a divisao de 64 bits propria).
+WINVM_OBJS := $(BUILD)/winvm.o $(BUILD)/winvm_cpu.o $(BUILD)/winvm_pe.o \
+	$(BUILD)/winvm_api.o $(BUILD)/winvm_glue.o
+
+$(WINVM_OBJS): $(BUILD)/%.o: winvm/%.c winvm/winvm.h winvm/winvm_internal.h \
+		winvm/winvm_glue.h | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -fno-tree-loop-distribute-patterns -c -o $@ $<
+
+test-winvm:
+	$(PYTHON) tests/run_winvm_tests.py
+
+$(BUILD)/test_winvm_cpu_prefix: tests/test_winvm_cpu_prefix.c \
+		winvm/winvm_cpu.c winvm/winvm_api.c winvm/winvm_pe.c \
+		winvm/winvm_internal.h winvm/winvm.h | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror \
+		-fsanitize=address,undefined -g -o $@ \
+		tests/test_winvm_cpu_prefix.c winvm/winvm_cpu.c winvm/winvm_api.c \
+		winvm/winvm_pe.c
+
+test-winvm-cpu: $(BUILD)/test_winvm_cpu_prefix
+	./$(BUILD)/test_winvm_cpu_prefix
+
+$(BUILD)/test_frame_allocator: tests/test_frame_allocator.c \
+		memory/frame_allocator.c memory/frame_allocator.h memory/e820.h | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -no-pie \
+		-Wl,--defsym=__kernel_end=0x100000 -Imemory \
+		-o $@ tests/test_frame_allocator.c memory/frame_allocator.c
+
+test-frame-allocator: $(BUILD)/test_frame_allocator
+	./$(BUILD)/test_frame_allocator
+
+$(BUILD)/test_winvm_gui_callback: tests/test_winvm_gui_callback.c \
+		winvm/winvm.c winvm/winvm_cpu.c winvm/winvm_pe.c \
+		winvm/winvm_api.c winvm/winvm.h winvm/winvm_internal.h | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror \
+		-fsanitize=address,undefined -g -o $@ \
+		tests/test_winvm_gui_callback.c winvm/winvm.c winvm/winvm_cpu.c \
+		winvm/winvm_pe.c winvm/winvm_api.c
+
+test-winvm-gui: $(BUILD)/test_winvm_gui_callback
+	./$(BUILD)/test_winvm_gui_callback
+
 $(BUILD)/payload.elf: $(BUILD)/stage2.o $(BUILD)/interrupt_stubs.o \
 		$(BUILD)/context_switch.o $(BUILD)/user_mode_asm.o \
 		$(BUILD)/bios_disk_asm.o \
@@ -361,6 +409,7 @@ $(BUILD)/payload.elf: $(BUILD)/stage2.o $(BUILD)/interrupt_stubs.o \
 		$(BUILD)/tetris.o $(BUILD)/paint.o $(BUILD)/ata.o \
 		$(BUILD)/bios_disk.o $(BUILD)/bios_disk_asm.o $(BUILD)/ahci.o \
 		$(BUILD)/bios_video.o $(BUILD)/fat32.o $(BUILD)/shell.o \
+		$(WINVM_OBJS) \
 		$(BUILD)/rtl8192se.o $(BUILD)/rtl8192se_hw.o \
 		$(BUILD)/rtl8192se_tables.o \
 		$(BUILD)/rtl8192se_firmware.o \
@@ -373,10 +422,12 @@ $(BUILD)/payload.bin: $(BUILD)/payload.elf
 $(BUILD)/texugos.img: $(BUILD)/boot.bin $(BUILD)/payload.bin $(BUILD)/tbs.bin \
 		$(BUILD)/HELLO.TEF $(BUILD)/ARENA.TEF $(BUILD)/SNAKE.TEF \
 		$(BUILD)/TETRIS.TEF $(BUILD)/PAINT.TEF $(BUILD)/TERMINAL.TEF \
-		tools/mkimage.py $(RTL8192SE_FIRMWARE)
+		tools/mkimage.py $(RTL8192SE_FIRMWARE) $(WINVM_EXE) $(DOOM_WAD)
 	$(PYTHON) tools/mkimage.py $(BUILD)/boot.bin $(BUILD)/payload.bin $@ \
 		--tbs $(BUILD)/tbs.bin \
 		$(if $(strip $(RTL8192SE_FIRMWARE)),--rtl8192se-firmware "$(RTL8192SE_FIRMWARE)") \
+		$(WINVM_EXE_ARG) \
+		$(DOOM_WAD_ARG) \
 		--tef-file $(BUILD)/HELLO.TEF \
 		--tef-file $(BUILD)/ARENA.TEF \
 		--tef-file $(BUILD)/SNAKE.TEF \
@@ -388,10 +439,12 @@ $(BUILD)/texugos-hp-g42.img: BIOS_DISK := 1
 $(BUILD)/texugos-hp-g42.img: $(BUILD)/boot.bin $(BUILD)/payload.bin $(BUILD)/tbs.bin \
 		$(BUILD)/HELLO.TEF $(BUILD)/ARENA.TEF $(BUILD)/SNAKE.TEF \
 		$(BUILD)/TETRIS.TEF $(BUILD)/PAINT.TEF $(BUILD)/TERMINAL.TEF \
-		tools/mkimage.py $(RTL8192SE_FIRMWARE)
+		tools/mkimage.py $(RTL8192SE_FIRMWARE) $(WINVM_EXE) $(DOOM_WAD)
 	$(PYTHON) tools/mkimage.py $(BUILD)/boot.bin $(BUILD)/payload.bin $@ \
 		--tbs $(BUILD)/tbs.bin \
 		$(if $(strip $(RTL8192SE_FIRMWARE)),--rtl8192se-firmware "$(RTL8192SE_FIRMWARE)") \
+		$(WINVM_EXE_ARG) \
+		$(DOOM_WAD_ARG) \
 		--tef-file $(BUILD)/HELLO.TEF \
 		--tef-file $(BUILD)/ARENA.TEF \
 		--tef-file $(BUILD)/SNAKE.TEF \
@@ -399,7 +452,7 @@ $(BUILD)/texugos-hp-g42.img: $(BUILD)/boot.bin $(BUILD)/payload.bin $(BUILD)/tbs
 		--tef-file $(BUILD)/PAINT.TEF \
 		--tef-file $(BUILD)/TERMINAL.TEF
 
-hp-g42: override BIOS_DISK := 1
+hp-g42: BIOS_DISK := 1
 hp-g42: $(BUILD)/texugos-hp-g42.img
 
 $(BUILD)/texugos.iso: $(BUILD)/texugos.img
@@ -414,7 +467,7 @@ test test-iso: TBS_TIMEOUT := 0
 test: all $(BUILD)/test_rtl8192se_firmware $(BUILD)/test_wpa2_crypto \
 		$(BUILD)/test_wpa2_handshake $(BUILD)/test_wpa2_ccmp_frame \
 		$(BUILD)/test_secure_random $(BUILD)/test_rtl8192se_probe \
-		$(BUILD)/test_tef
+		$(BUILD)/test_tef $(BUILD)/test_frame_allocator
 	$(BUILD)/test_rtl8192se_firmware
 	$(BUILD)/test_wpa2_crypto
 	$(BUILD)/test_wpa2_handshake
@@ -422,6 +475,7 @@ test: all $(BUILD)/test_rtl8192se_firmware $(BUILD)/test_wpa2_crypto \
 	$(BUILD)/test_secure_random
 	$(BUILD)/test_rtl8192se_probe
 	$(BUILD)/test_tef
+	$(BUILD)/test_frame_allocator
 	TEXUGOS_IMAGE=$(BUILD)/texugos.img $(PYTHON) -m unittest discover -s tests -v
 
 test-iso: $(BUILD)/texugos.iso

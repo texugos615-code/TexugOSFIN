@@ -12,7 +12,11 @@
 #include "user_mode.h"
 #include "video.h"
 
-#define WINDOW_COUNT 9u
+#define WINVM_WINDOW 9u
+#define WINDOW_COUNT 10u
+#define DESKTOP_APP_COUNT 9u
+#define WINVM_DRAW_COMMAND_MAX 96u
+#define WINVM_DRAW_TEXT_SIZE 96u
 #define TASKBAR_Y 184
 #define WINDOW_MIN_WIDTH 112u
 #define WINDOW_MIN_HEIGHT 72u
@@ -38,6 +42,16 @@ struct desktop_window {
     uint8_t maximized;
 };
 
+struct winvm_draw_command {
+    int32_t x;
+    int32_t y;
+    uint32_t width;
+    uint32_t height;
+    uint8_t color;
+    uint8_t is_text;
+    char text[WINVM_DRAW_TEXT_SIZE];
+};
+
 enum drag_mode {
     DRAG_NONE,
     DRAG_TITLE,
@@ -46,11 +60,11 @@ enum drag_mode {
 
 static const char *const window_titles[WINDOW_COUNT] = {
     "Files", "Settings", "Browser", "Arena", "Notepad", "Snake", "Tetris",
-    "Paint", "Terminal",
+    "Paint", "Terminal", "Windows app",
 };
 static const char *const task_titles[WINDOW_COUNT] = {
     "File", "Set", "Web", "Game", "Note", "Snake", "Tetris", "Paint",
-    "Term",
+    "Term", "Win32",
 };
 static struct desktop_window windows[WINDOW_COUNT];
 static uint32_t task_order[WINDOW_COUNT];
@@ -70,7 +84,47 @@ static enum drag_mode dragging;
 static int32_t hovered_icon = -1;
 static int32_t drag_offset_x;
 static int32_t drag_offset_y;
+static struct winvm_draw_command winvm_draw_commands[WINVM_DRAW_COMMAND_MAX];
+static uint32_t winvm_draw_command_count;
+static uint8_t winvm_bitmap[VIDEO_WIDTH * VIDEO_HEIGHT];
+static uint32_t winvm_bitmap_width;
+static uint32_t winvm_bitmap_height;
+static uint32_t winvm_bitmap_x;
+static uint32_t winvm_bitmap_y;
+static uint32_t winvm_bitmap_dest_width;
+static uint32_t winvm_bitmap_dest_height;
+static uint8_t winvm_bitmap_valid;
+static char winvm_window_title[48];
+static int32_t winvm_previous_window = -1;
+static uint8_t winvm_started_desktop;
+static uint8_t winvm_previous_mouse_buttons;
+static uint32_t winvm_previous_mouse_x;
+static uint32_t winvm_previous_mouse_y;
 static void desktop_idle_refresh(void);
+
+static int start_desktop(void)
+{
+    if (desktop_active != 0u) {
+        return 1;
+    }
+    for (uint32_t index = 0u; index < WINDOW_COUNT; ++index) {
+        windows[index] = (struct desktop_window){0};
+    }
+    task_order_count = 0u;
+    active_window = -1;
+    menu_open = 0u;
+    return_to_shell_requested = 0u;
+    window_placement_sequence = 0u;
+    dragging = DRAG_NONE;
+    hovered_icon = -1;
+    desktop_apps_initialize();
+    if (!video_set_graphics_mode()) {
+        return 0;
+    }
+    desktop_active = 1u;
+    shell_set_idle_hook(desktop_idle_refresh);
+    return 1;
+}
 
 static void add_task(uint32_t window_index)
 {
@@ -265,7 +319,7 @@ static void draw_wallpaper(void)
     /* Fundo liso, uma unica cor. */
     video_fill_rect(0, 0, VIDEO_WIDTH, (uint32_t)TASKBAR_Y, 3u);
 
-    for (uint32_t index = 0; index < WINDOW_COUNT; ++index) {
+    for (uint32_t index = 0; index < DESKTOP_APP_COUNT; ++index) {
         draw_icon(index);
     }
 
@@ -324,7 +378,9 @@ static void draw_window(uint32_t index)
 
     /* Moldura lisa e sem sombra, com borda fina e cantos suaves. */
     video_draw_panel(x, y, width, height, frame, edge, 3u);
-    const char *title = window_titles[index];
+    const char *title = index == WINVM_WINDOW &&
+                                winvm_window_title[0] != '\0'
+                            ? winvm_window_title : window_titles[index];
     if (tef_app_running != 0u && (int32_t)index == active_window &&
         tef_app_name_length != 0u) {
         title = tef_app_name;
@@ -344,7 +400,41 @@ static void draw_window(uint32_t index)
 
     /* Area do aplicativo, com borda propria. */
     video_fill_rect(x + 3, y + 17, width - 6u, height - 20u, 15u);
-    if (tef_app_running == 0u || (int32_t)index != active_window) {
+    if (index == WINVM_WINDOW) {
+        if (winvm_bitmap_valid != 0u) {
+            uint32_t client_width = width - 6u;
+            uint32_t client_height = height - 20u;
+            uint32_t bitmap_width = winvm_bitmap_dest_width;
+            uint32_t bitmap_height = winvm_bitmap_dest_height;
+            if (winvm_bitmap_x < client_width &&
+                winvm_bitmap_y < client_height) {
+                if (bitmap_width > client_width - winvm_bitmap_x) {
+                    bitmap_width = client_width - winvm_bitmap_x;
+                }
+                if (bitmap_height > client_height - winvm_bitmap_y) {
+                    bitmap_height = client_height - winvm_bitmap_y;
+                }
+                video_draw_indexed_bitmap_scaled(
+                    x + 3 + (int32_t)winvm_bitmap_x,
+                    y + 17 + (int32_t)winvm_bitmap_y, bitmap_width,
+                    bitmap_height, winvm_bitmap, winvm_bitmap_width,
+                    winvm_bitmap_height, winvm_bitmap_width);
+            }
+        }
+        for (uint32_t command_index = 0u;
+             command_index < winvm_draw_command_count; ++command_index) {
+            const struct winvm_draw_command *command =
+                &winvm_draw_commands[command_index];
+            if (command->is_text != 0u) {
+                video_draw_text(x + 3 + command->x, y + 17 + command->y,
+                                command->text, command->color);
+            } else {
+                video_fill_rect(x + 3 + command->x, y + 17 + command->y,
+                                command->width, command->height,
+                                command->color);
+            }
+        }
+    } else if (tef_app_running == 0u || (int32_t)index != active_window) {
         desktop_app_draw(index, x + 3, y + 17,
                          width - 6u, height - 20u);
     }
@@ -471,7 +561,7 @@ static int32_t icon_index_at(uint32_t x, uint32_t y)
         uint32_t column = (x - 8u) / (uint32_t)ICON_COLUMN_PITCH;
         uint32_t row = (y - 12u) / (uint32_t)ICON_ROW_PITCH;
         uint32_t index = column < 2u ? row * 2u + column : 8u + row;
-        if (index < WINDOW_COUNT) {
+        if (index < DESKTOP_APP_COUNT) {
             return (int32_t)index;
         }
     }
@@ -490,7 +580,7 @@ static void handle_click(uint32_t x, uint32_t y)
             uint32_t column = x < 70u ? 0u : 1u;
             uint32_t row = (y - 66u) / (uint32_t)MENU_ROW_PITCH;
             uint32_t index = row * 2u + column;
-            if (index < WINDOW_COUNT) {
+            if (index < DESKTOP_APP_COUNT) {
                 open_window(index);
             }
         }
@@ -906,24 +996,9 @@ int desktop_run_tef(const uint8_t *binary, uint32_t binary_size,
     }
     int started_desktop = desktop_active == 0u;
     int32_t previous_window = active_window;
-    if (started_desktop) {
-        for (uint32_t index = 0; index < WINDOW_COUNT; ++index) {
-            windows[index] = (struct desktop_window){0};
-        }
-        task_order_count = 0u;
-        active_window = -1;
-        menu_open = 0u;
-        return_to_shell_requested = 0u;
-        window_placement_sequence = 0u;
-        dragging = DRAG_NONE;
-        hovered_icon = -1;
-        desktop_apps_initialize();
-        if (!video_set_graphics_mode()) {
-            console_write("Unable to set graphics mode.\n");
-            return 0;
-        }
-        desktop_active = 1u;
-        shell_set_idle_hook(desktop_idle_refresh);
+    if (started_desktop && !start_desktop()) {
+        console_write("Unable to set graphics mode.\n");
+        return 0;
     }
 
     tef_app_name_length = name_length < sizeof(tef_app_name)
@@ -953,6 +1028,281 @@ int desktop_run_tef(const uint8_t *binary, uint32_t binary_size,
         desktop_refresh();
     }
     return executed;
+}
+
+int desktop_winvm_open(const char *title, uint32_t client_width,
+                       uint32_t client_height)
+{
+    uint8_t started_desktop = desktop_active == 0u;
+    int32_t previous_window = active_window;
+    if (title == 0 || !start_desktop()) {
+        return 0;
+    }
+    winvm_started_desktop = started_desktop;
+    winvm_previous_window = started_desktop ? -1 : previous_window;
+    uint32_t title_index = 0u;
+    while (title[title_index] != '\0' &&
+           title_index + 1u < sizeof(winvm_window_title)) {
+        winvm_window_title[title_index] = title[title_index];
+        ++title_index;
+    }
+    winvm_window_title[title_index] = '\0';
+    winvm_draw_command_count = 0u;
+    winvm_bitmap_valid = 0u;
+    open_window(WINVM_WINDOW);
+    struct desktop_window *window = &windows[WINVM_WINDOW];
+    if (client_width < WINDOW_MIN_WIDTH - 6u) {
+        client_width = WINDOW_MIN_WIDTH - 6u;
+    }
+    if (client_height < WINDOW_MIN_HEIGHT - 20u) {
+        client_height = WINDOW_MIN_HEIGHT - 20u;
+    }
+    if (client_width > VIDEO_WIDTH - 6u) {
+        client_width = VIDEO_WIDTH - 6u;
+    }
+    if (client_height > TASKBAR_Y - 15u - 20u) {
+        client_height = TASKBAR_Y - 15u - 20u;
+    }
+    window->width = client_width + 6u;
+    window->height = client_height + 20u;
+    window->x = ((int32_t)VIDEO_WIDTH - (int32_t)window->width) / 2;
+    window->y = 24 + ((TASKBAR_Y - 24 - (int32_t)window->height) / 2);
+    mouse_clear_clicks();
+    struct mouse_state mouse;
+    uint32_t mouse_x;
+    uint32_t mouse_y;
+    read_pointer(&mouse, &mouse_x, &mouse_y);
+    winvm_previous_mouse_x = mouse_x;
+    winvm_previous_mouse_y = mouse_y;
+    winvm_previous_mouse_buttons = mouse.buttons;
+    desktop_refresh();
+    return 1;
+}
+
+void desktop_winvm_close(void)
+{
+    if (windows[WINVM_WINDOW].open == 0u) {
+        return;
+    }
+    windows[WINVM_WINDOW].open = 0u;
+    windows[WINVM_WINDOW].minimized = 0u;
+    remove_task(WINVM_WINDOW);
+    winvm_draw_command_count = 0u;
+    winvm_bitmap_valid = 0u;
+    winvm_window_title[0] = '\0';
+    active_window =
+        winvm_previous_window >= 0 &&
+                windows[(uint32_t)winvm_previous_window].open
+            ? winvm_previous_window : -1;
+    if (winvm_started_desktop != 0u) {
+        exit_to_shell();
+    } else {
+        desktop_refresh();
+    }
+    winvm_previous_window = -1;
+    winvm_started_desktop = 0u;
+}
+
+void desktop_winvm_fill_rect(int32_t x, int32_t y, uint32_t width,
+                             uint32_t height, uint8_t color)
+{
+    if (windows[WINVM_WINDOW].open == 0u || width == 0u || height == 0u) {
+        return;
+    }
+    uint32_t client_width = windows[WINVM_WINDOW].width - 6u;
+    uint32_t client_height = windows[WINVM_WINDOW].height - 20u;
+    if (x < 0) {
+        uint32_t trim = (uint32_t)(-(int64_t)x);
+        if (trim >= width) {
+            return;
+        }
+        width -= trim;
+        x = 0;
+    }
+    if (y < 0) {
+        uint32_t trim = (uint32_t)(-(int64_t)y);
+        if (trim >= height) {
+            return;
+        }
+        height -= trim;
+        y = 0;
+    }
+    if ((uint32_t)x >= client_width || (uint32_t)y >= client_height) {
+        return;
+    }
+    if (width > client_width - (uint32_t)x) {
+        width = client_width - (uint32_t)x;
+    }
+    if (height > client_height - (uint32_t)y) {
+        height = client_height - (uint32_t)y;
+    }
+    if (x == 0 && y == 0 && width == client_width &&
+        height == client_height) {
+        winvm_draw_command_count = 0u;
+        winvm_bitmap_valid = 0u;
+    }
+    if (winvm_draw_command_count == WINVM_DRAW_COMMAND_MAX) {
+        winvm_draw_command_count = 0u;
+    }
+    winvm_draw_commands[winvm_draw_command_count++] =
+        (struct winvm_draw_command){
+            .x = x, .y = y, .width = width, .height = height,
+            .color = color, .is_text = 0u,
+        };
+}
+
+void desktop_winvm_blit_rgb32(int32_t x, int32_t y, uint32_t dest_width,
+                              uint32_t dest_height, const uint8_t *pixels,
+                              uint32_t source_width, uint32_t source_height,
+                              uint32_t stride, int top_down)
+{
+    if (windows[WINVM_WINDOW].open == 0u || pixels == 0 ||
+        source_width == 0u || source_height == 0u ||
+        source_width > VIDEO_VBE_WIDTH || source_height > VIDEO_VBE_HEIGHT ||
+        stride < source_width * 4u || dest_width == 0u ||
+        dest_height == 0u || x < 0 || y < 0) {
+        return;
+    }
+    uint32_t client_width = windows[WINVM_WINDOW].width - 6u;
+    uint32_t client_height = windows[WINVM_WINDOW].height - 20u;
+    if ((uint32_t)x >= client_width || (uint32_t)y >= client_height) {
+        return;
+    }
+    if (dest_width > client_width - (uint32_t)x) {
+        dest_width = client_width - (uint32_t)x;
+    }
+    if (dest_height > client_height - (uint32_t)y) {
+        dest_height = client_height - (uint32_t)y;
+    }
+    uint32_t bitmap_width =
+        source_width > VIDEO_WIDTH ? VIDEO_WIDTH : source_width;
+    uint32_t bitmap_height =
+        source_height > VIDEO_HEIGHT ? VIDEO_HEIGHT : source_height;
+    for (uint32_t row = 0u; row < bitmap_height; ++row) {
+        uint32_t scaled_row = row * source_height / bitmap_height;
+        uint32_t source_row = top_down != 0
+                                  ? scaled_row : source_height - 1u - scaled_row;
+        const uint8_t *source = pixels + source_row * stride;
+        for (uint32_t column = 0u; column < bitmap_width; ++column) {
+            uint32_t source_column = column * source_width / bitmap_width;
+            uint8_t blue = source[source_column * 4u];
+            uint8_t green = source[source_column * 4u + 1u];
+            uint8_t red = source[source_column * 4u + 2u];
+            winvm_bitmap[row * bitmap_width + column] =
+                video_palette_index_rgb(red, green, blue);
+        }
+    }
+    winvm_bitmap_width = bitmap_width;
+    winvm_bitmap_height = bitmap_height;
+    winvm_bitmap_x = (uint32_t)x;
+    winvm_bitmap_y = (uint32_t)y;
+    winvm_bitmap_dest_width = dest_width;
+    winvm_bitmap_dest_height = dest_height;
+    winvm_bitmap_valid = 1u;
+    winvm_draw_command_count = 0u;
+}
+
+void desktop_winvm_set_title(const char *title)
+{
+    if (windows[WINVM_WINDOW].open == 0u || title == 0) {
+        return;
+    }
+    uint32_t index = 0u;
+    while (title[index] != '\0' && index + 1u < sizeof(winvm_window_title)) {
+        winvm_window_title[index] = title[index];
+        ++index;
+    }
+    winvm_window_title[index] = '\0';
+    desktop_refresh();
+}
+
+void desktop_winvm_draw_text(int32_t x, int32_t y, const char *text,
+                             uint8_t color)
+{
+    if (windows[WINVM_WINDOW].open == 0u || text == 0 || x < 0 || y < 0) {
+        return;
+    }
+    uint32_t client_width = windows[WINVM_WINDOW].width - 6u;
+    uint32_t client_height = windows[WINVM_WINDOW].height - 20u;
+    if ((uint32_t)x >= client_width || (uint32_t)y + 9u > client_height) {
+        return;
+    }
+    if (winvm_draw_command_count == WINVM_DRAW_COMMAND_MAX) {
+        winvm_draw_command_count = 0u;
+    }
+    struct winvm_draw_command *command =
+        &winvm_draw_commands[winvm_draw_command_count++];
+    *command = (struct winvm_draw_command){
+        .x = x, .y = y, .color = color, .is_text = 1u,
+    };
+    uint32_t index = 0u;
+    while (text[index] != '\0' && index + 1u < sizeof(command->text) &&
+           video_text_width(command->text) < client_width - (uint32_t)x) {
+        command->text[index] = text[index];
+        command->text[index + 1u] = '\0';
+        ++index;
+    }
+}
+
+int desktop_winvm_poll(uint32_t *message, uint32_t *wparam,
+                       int32_t *x, int32_t *y)
+{
+    if (message == 0 || wparam == 0 || x == 0 || y == 0 ||
+        windows[WINVM_WINDOW].open == 0u) {
+        return 0;
+    }
+    struct keyboard_key_event key_event;
+    if (keyboard_read_key_event(&key_event)) {
+        *message = key_event.pressed != 0u ? 0x0100u : 0x0101u;
+        *wparam = key_event.virtual_key;
+        *x = 0;
+        *y = 0;
+        return 1;
+    }
+    struct mouse_state mouse;
+    uint32_t mouse_x;
+    uint32_t mouse_y;
+    read_pointer(&mouse, &mouse_x, &mouse_y);
+    struct desktop_window *window = &windows[WINVM_WINDOW];
+    int32_t local_x = (int32_t)mouse_x - window->x - 3;
+    int32_t local_y = (int32_t)mouse_y - window->y - 17;
+    uint8_t pressed =
+        (uint8_t)((mouse.buttons & 1u) != 0u &&
+                  (winvm_previous_mouse_buttons & 1u) == 0u);
+    uint8_t released =
+        (uint8_t)((mouse.buttons & 1u) == 0u &&
+                  (winvm_previous_mouse_buttons & 1u) != 0u);
+    uint8_t moved = (uint8_t)(mouse_x != winvm_previous_mouse_x ||
+                              mouse_y != winvm_previous_mouse_y);
+    winvm_previous_mouse_x = mouse_x;
+    winvm_previous_mouse_y = mouse_y;
+    winvm_previous_mouse_buttons = mouse.buttons;
+    if (pressed != 0u && mouse_y >= (uint32_t)window->y &&
+        mouse_y < (uint32_t)(window->y + 15) &&
+        mouse_x >= (uint32_t)(window->x + (int32_t)window->width - 14)) {
+        *message = 0x0010u; /* WM_CLOSE */
+        *wparam = 0u;
+        *x = local_x;
+        *y = local_y;
+        return 1;
+    }
+    if ((pressed != 0u || released != 0u || moved != 0u) &&
+        local_x >= 0 && local_y >= 0 &&
+        (uint32_t)local_x < window->width - 6u &&
+        (uint32_t)local_y < window->height - 20u) {
+        *message = pressed != 0u ? 0x0201u
+                   : released != 0u ? 0x0202u : 0x0200u;
+        *wparam = (mouse.buttons & 1u) != 0u ? 1u : 0u;
+        *x = local_x;
+        *y = local_y;
+        return 1;
+    }
+    return 0;
+}
+
+void desktop_winvm_present(void)
+{
+    desktop_refresh();
 }
 
 /* Redesenho forcado: o Terminal usa antes de comandos demorados. */

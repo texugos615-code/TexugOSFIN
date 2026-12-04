@@ -450,8 +450,8 @@ void kernel_main(uint32_t boot_magic, uint32_t memory_map_address,
     __asm__ volatile ("cli" : : : "memory");
     console_clear();
     console_write("TexugOS - BIOS boot stage\n\n");
-    (void)ata_bios_initialize();
     interrupts_initialize();
+    pic_initialize();
     console_write("IDT: early exception handlers installed\n");
 
     if (boot_magic != BOOT_MAGIC || memory_map_address != 0x5000u ||
@@ -473,7 +473,7 @@ void kernel_main(uint32_t boot_magic, uint32_t memory_map_address,
     console_write_u32((uint32_t)(usable_bytes >> 20));
     console_write(" MiB\n");
     paging_initialize();
-    console_write("Paging: 16 MiB identity map active\n");
+    console_write("Paging: 64 MiB identity map active\n");
 
     frame_allocator_initialize(E820_BUFFER, memory_map_entries);
     heap_initialize();
@@ -492,6 +492,7 @@ void kernel_main(uint32_t boot_magic, uint32_t memory_map_address,
         console_write("PCI: inventory limit reached; some devices omitted\n");
     }
     console_write("Storage: probing ATA, AHCI, and BIOS disk...\n");
+    (void)ata_bios_initialize();
     int storage_available = ata_initialize();
     if (!storage_available) {
         console_write("Storage: ATA PIO device not detected; continuing "
@@ -530,7 +531,6 @@ void kernel_main(uint32_t boot_magic, uint32_t memory_map_address,
         console_write("Network: no supported interface\n");
     }
 
-    pic_initialize();
     pit_initialize(100u);
     pic_unmask_irq(0u);
     keyboard_initialize();

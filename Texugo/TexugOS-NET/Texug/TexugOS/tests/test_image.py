@@ -8,7 +8,8 @@ import unittest
 
 IMAGE_PATH = pathlib.Path(os.environ.get("TEXUGOS_IMAGE", "build/texugos.img"))
 SECTOR_SIZE = 512
-BOOT_PAYLOAD_SECTORS = 512
+PARTITION_START = 2048
+BOOT_PAYLOAD_SECTORS = 768
 BOOT_READ_CHUNK_SECTORS = 32
 TBS_LBA = BOOT_PAYLOAD_SECTORS + 1
 TBS_SECTORS = 32
@@ -177,6 +178,159 @@ class BootImageTests(unittest.TestCase):
         data_offset = (data_start + cluster - 2) * SECTOR_SIZE
         stored = image[data_offset : data_offset + len(executable)]
         self.assertEqual(stored, executable)
+
+    def test_winvm_pe_executable_is_added_as_doom_exe(self):
+        executable = bytearray(512)
+        executable[:2] = b"MZ"
+        struct.pack_into("<I", executable, 0x3C, 0x40)
+        executable[0x40:0x44] = b"PE\0\0"
+        struct.pack_into("<H", executable, 0x44, 0x014C)
+        struct.pack_into("<H", executable, 0x58, 0x010B)
+        with tempfile.TemporaryDirectory(prefix="texugos-winvm-image-") as directory:
+            temp = pathlib.Path(directory)
+            boot_path = temp / "boot.bin"
+            payload_path = temp / "payload.bin"
+            exe_path = temp / "doomgeneric.exe"
+            output_path = temp / "image.img"
+            boot_path.write_bytes(self.image[:SECTOR_SIZE])
+            payload_path.write_bytes(
+                self.image[
+                    SECTOR_SIZE : (BOOT_PAYLOAD_SECTORS + 1) * SECTOR_SIZE
+                ]
+            )
+            exe_path.write_bytes(executable)
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(pathlib.Path(__file__).parents[1] / "tools" / "mkimage.py"),
+                    str(boot_path),
+                    str(payload_path),
+                    str(output_path),
+                    "--exe-file",
+                    str(exe_path),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+            image = output_path.read_bytes()
+        volume_start = 2048 * SECTOR_SIZE
+        reserved_sectors = struct.unpack_from("<H", image, volume_start + 14)[0]
+        fat_count = image[volume_start + 16]
+        fat_sectors = struct.unpack_from("<I", image, volume_start + 36)[0]
+        data_start = 2048 + reserved_sectors + fat_count * fat_sectors
+        root_offset = data_start * SECTOR_SIZE
+        entry = image[root_offset : root_offset + 32]
+        self.assertEqual(entry[:11], b"DOOM    EXE")
+        self.assertEqual(struct.unpack_from("<I", entry, 28)[0], len(executable))
+
+        cluster = struct.unpack_from("<H", entry, 26)[0]
+        data_offset = (data_start + cluster - 2) * SECTOR_SIZE
+        self.assertEqual(image[data_offset : data_offset + len(executable)],
+                         executable)
+
+    def test_doom_iwad_is_added_to_fat32_root(self):
+        wad = bytearray(b"IWAD" + struct.pack("<II", 1, 12) + bytes(512))
+        wad.extend(bytes(600))
+        with tempfile.TemporaryDirectory(prefix="texugos-iwad-image-") as directory:
+            temp = pathlib.Path(directory)
+            boot_path = temp / "boot.bin"
+            payload_path = temp / "payload.bin"
+            wad_path = temp / "DOOM1.WAD"
+            output_path = temp / "image.img"
+            boot_path.write_bytes(self.image[:SECTOR_SIZE])
+            payload_path.write_bytes(
+                self.image[
+                    SECTOR_SIZE : (BOOT_PAYLOAD_SECTORS + 1) * SECTOR_SIZE
+                ]
+            )
+            wad_path.write_bytes(wad)
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(pathlib.Path(__file__).parents[1] / "tools" / "mkimage.py"),
+                    str(boot_path),
+                    str(payload_path),
+                    str(output_path),
+                    "--iwad-file",
+                    str(wad_path),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+            image = output_path.read_bytes()
+        volume_start = PARTITION_START * SECTOR_SIZE
+        reserved_sectors = struct.unpack_from("<H", image, volume_start + 14)[0]
+        fat_sectors = struct.unpack_from("<I", image, volume_start + 36)[0]
+        data_start = PARTITION_START + reserved_sectors + 2 * fat_sectors
+        root_offset = data_start * SECTOR_SIZE
+        entry = image[root_offset : root_offset + 32]
+        self.assertEqual(entry[:11], b"DOOM1   WAD")
+        self.assertEqual(struct.unpack_from("<I", entry, 28)[0], len(wad))
+
+        cluster = struct.unpack_from("<H", entry, 26)[0]
+        first_fat = (PARTITION_START + reserved_sectors) * SECTOR_SIZE
+        stored = bytearray()
+        while cluster < 0x0FFFFFF8:
+            data_offset = (data_start + cluster - 2) * SECTOR_SIZE
+            stored.extend(image[data_offset : data_offset + SECTOR_SIZE])
+            cluster = struct.unpack_from("<I", image, first_fat + cluster * 4)[0]
+        self.assertEqual(bytes(stored[: len(wad)]), bytes(wad))
+
+    def test_image_builder_rejects_invalid_wad_header(self):
+        with tempfile.TemporaryDirectory(prefix="texugos-invalid-iwad-") as directory:
+            temp = pathlib.Path(directory)
+            boot_path = temp / "boot.bin"
+            payload_path = temp / "payload.bin"
+            wad_path = temp / "DOOM1.WAD"
+            output_path = temp / "image.img"
+            boot_path.write_bytes(bytes(510) + b"\x55\xaa")
+            payload_path.write_bytes(b"payload")
+            wad_path.write_bytes(b"not a wad")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(pathlib.Path(__file__).parents[1] / "tools" / "mkimage.py"),
+                    str(boot_path),
+                    str(payload_path),
+                    str(output_path),
+                    "--iwad-file",
+                    str(wad_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("IWAD or PWAD header", result.stderr)
+
+    def test_winvm_rejects_non_pe_executable(self):
+        with tempfile.TemporaryDirectory(prefix="texugos-invalid-winvm-") as directory:
+            temp = pathlib.Path(directory)
+            boot_path = temp / "boot.bin"
+            payload_path = temp / "payload.bin"
+            exe_path = temp / "not-pe.exe"
+            output_path = temp / "image.img"
+            boot_path.write_bytes(bytes(510) + b"\x55\xaa")
+            payload_path.write_bytes(b"payload")
+            exe_path.write_bytes(b"not a PE executable")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(pathlib.Path(__file__).parents[1] / "tools" / "mkimage.py"),
+                    str(boot_path),
+                    str(payload_path),
+                    str(output_path),
+                    "--exe-file",
+                    str(exe_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("PE32 x86", result.stderr)
 
     def test_multiple_tef_apps_are_added_to_fat32(self):
         with tempfile.TemporaryDirectory(prefix="texugos-tef-apps-") as directory:

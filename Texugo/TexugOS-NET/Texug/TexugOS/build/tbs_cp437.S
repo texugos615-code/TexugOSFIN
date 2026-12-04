@@ -3,7 +3,7 @@
 #
 # Carregado pelo estagio 1 em 0000:8000. Mostra o menu de boot, permite editar
 # os parametros, abre uma linha de comando propria, testa a memoria, lista o
-# hardware e, por fim, carrega o payload do TexugOS (LBA 1..512) em
+# hardware e, por fim, carrega o payload do TexugOS (LBA 1..768) em
 # 1000:0000 e salta para ele.
 #
 # Entrega ao kernel (bloco de boot em 0x5800):
@@ -34,7 +34,7 @@
 .set BOOTINFO,   0x5800
 .set KSEG,       0x1000
 .set KLBA,       1
-.set KSECTORS,   512
+.set KSECTORS,   768
 
 .set N_ENTRIES,  9
 .set ACT_BOOT,    0

@@ -18,7 +18,7 @@ freestanding C entry point. The entry point installs the IDT exception handlers
 before paging and device initialization, so early CPU faults stop with vector,
 EIP, and page-fault address diagnostics instead of an unexplained reset. It
 then remaps and masks the 8259 PIC before probing devices, reports usable RAM,
-initializes and enables a 16 MiB identity-mapped paging region, and starts the
+initializes and enables a 64 MiB identity-mapped paging region, and starts the
 PIT at 100 Hz before unmasking its IRQ. Timer
 interrupts are acknowledged and counted. A physical-frame bitmap is populated
 from E820; the linker places zero-initialized kernel data above 1 MiB, outside
@@ -88,6 +88,42 @@ graphical game TEFs from the shell with `run arena.tef`, `run snake.tef`, or
 an interactive prompt with `clear`, `mouse`, `get URL`, and `exit` commands;
 `HELLO.TEF` remains the minimal terminal-mode example.
 
+### Windows executables (WinVM)
+
+Run 32-bit x86 PE executables stored on the FAT32 volume with `run FILE.EXE`.
+The WinVM can display a basic GUI window in the TexugOS desktop and supports a
+small initial subset of User32/GDI APIs for class registration, window/message
+handling, text, rectangle drawing, and 32-bit uncompressed RGB DIB presentation.
+RGB DIBs up to 640x480 are downsampled to the logical desktop size, then
+scaled to the app window in 640x480 VBE mode.
+Keyboard down/up events, including arrow keys, and closing the desktop window
+are forwarded to the program. The guest CRT can open and seek files and create
+simple child directories in the shell's current FAT32 directory, enabling
+basic WAD loading and game initialization. The VM reserves
+8-20 MiB of contiguous physical memory below the 64 MiB identity-mapping limit;
+the executable file is limited to 2 MiB. This is not a
+general Windows compatibility layer: programs that depend on unsupported
+Win32 APIs, controls, fonts, or graphics features will not run correctly. The
+instruction budget applies to console programs; graphical programs continue
+running until they exit or are cancelled. The focused callback regression test
+is available with `make test-winvm-gui`, and
+the contiguous frame allocator has a focused test at
+`make test-frame-allocator`.
+
+The image does not contain a Windows game by default. To include a compatible
+PE32 Doom executable you already have, build with:
+
+```sh
+make WINVM_EXE=build/doomgeneric.exe
+```
+
+The image builder validates it, stores it in the FAT32 root under the short
+name `DOOM.EXE`, and enforces the WinVM's 2 MiB file limit. To add a WAD,
+place `DOOM1.WAD` in `DOOMWAD/`; the build includes it in the FAT32 root under
+that name so Doom can find it. The image builder checks its WAD header and
+lump directory. Neither the game executable nor its WAD is bundled with
+TexugOS by default.
+
 The default image is a raw, partitioned 64 MiB BIOS disk image. `make iso`
 packages it in a BIOS El Torito ISO using hard-disk emulation. The ISO still
 requires a separate writable ATA disk for FAT32 storage; `make run-iso`
@@ -116,12 +152,14 @@ without BIOS disk access and continue with ATA PIO/AHCI:
 make -B BIOS_DISK=0 build/texugos.img
 ```
 
-Use `make -B BIOS_DISK=0 hp-g42` to build the HP G42 image instead.
+The HP G42 target uses BIOS CHS disk access at runtime and skips the EDD probe,
+which hangs on some firmware. The BIOS boot sector still uses EDD with CHS
+fallback to load the kernel.
 
 The BIOS boot sector still uses BIOS disk services to load the kernel; this
-option only disables the kernel's later BIOS disk probe and access. It can
-therefore remove runtime access to a USB boot disk. The default remains
-`BIOS_DISK=1`.
+option disables the kernel's later BIOS disk access. The default for generic
+images is `BIOS_DISK=0`; ATA PIO/AHCI probing continues. The HP G42 target
+enables runtime BIOS access using CHS without calling the EDD probe.
 
 `make test` builds the image, checks its boot-sector signature and FAT32
 partition layout, and runs a headless QEMU test. It checks the kernel's boot
@@ -154,8 +192,8 @@ make hp-g42
 ```
 
 If `build/rtl8192sefw.bin` already exists, the Makefile selects it automatically
-when building the HP image. The HP target enables BIOS EDD disk access so the
-boot USB volume remains available for FAT32 reads and writes.
+when building the HP image. Runtime access to the boot USB volume uses CHS so
+the kernel does not invoke the firmware's hanging EDD probe.
 The output is a raw `.img` disk image, not an ISO. In Rufus, write it as a
 DD/raw image when prompted; do not extract it in ISO mode.
 The supplied file is embedded in the boot payload and copied to the FAT32
@@ -178,7 +216,7 @@ target devices have not been tested directly by the project.
 ## Current status and limitations
 
 - Implemented: BIOS boot sector, LBA disk read, E820 handoff, A20 enable,
-  protected-mode transition, initial 16 MiB paging, CPU exceptions, PIC IRQ
+  protected-mode transition, initial 64 MiB paging, CPU exceptions, PIC IRQ
   handling, 100 Hz PIT timer, E820-backed frame allocation with a bounded
   low-memory allocator for 32-bit DMA, kernel heap, and
   preemptive kernel threads, ATA PIO, FAT32 file/directory operations, a

@@ -1,15 +1,15 @@
-# Estagio 1 (MBR): carrega o TBS (menu, estagio 2) do LBA 513 para 0000:8000
+# Estagio 1 (MBR): carrega o TBS (menu, estagio 2) do LBA 769 para 0000:8000
 # e salta para ele com DL = drive de boot. Se o TBS nao estiver presente
 # (assinatura "TBS2" em 0000:8004 ausente), carrega o payload diretamente
-# (LBA 1..512 em 1000:0000), como antes.
+# (LBA 1..768 em 1000:0000).
 #
 # Leitura: BIOS LBA estendida (INT 13h AH=42h, 32 setores por vez) com
 # fallback para CHS (INT 13h AH=02h, 1 setor por vez).
 
-.set TBS_LBA,      513
+.set TBS_LBA,      769
 .set TBS_SECTORS,  32
 .set TBS_SEGMENT,  0x0800
-.set PAYLOAD_SECTORS, 512
+.set PAYLOAD_SECTORS, 768
 
 .section .text
 .code16

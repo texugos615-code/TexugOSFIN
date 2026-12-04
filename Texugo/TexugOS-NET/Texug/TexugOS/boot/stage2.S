@@ -39,6 +39,21 @@ e820_done:
     movw %ax, %es
     movw %bp, %es:0x4ff0
 
+    # Capture CHS geometry while the BIOS is still in real mode. Some
+    # firmware hangs when AH=08 is called later through the protected-mode
+    # BIOS thunk.
+    movb $0, %es:0x5414
+    movb %es:0x5400, %dl
+    movb $0x08, %ah
+    int $0x13
+    jc chs_geometry_done
+    xorw %ax, %ax
+    movw %ax, %es
+    movw %cx, %es:0x5410
+    movw %dx, %es:0x5412
+    movb $1, %es:0x5414
+chs_geometry_done:
+
     inb $0x92, %al
     orb $0x02, %al
     andb $0xfe, %al

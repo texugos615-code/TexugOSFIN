@@ -2,6 +2,7 @@
 
 #include "console.h"
 #include "desktop.h"
+#include "fat32.h"
 #include "frame_allocator.h"
 #include "keyboard.h"
 #include "mouse.h"
@@ -113,6 +114,87 @@ static int copy_to_user(uint32_t address, const void *source, uint32_t size)
         destination[index] = bytes[index];
     }
     return 1;
+}
+
+/* ---- TEF file access (read-only, root directory, *.PNG) ----------------
+ * Kept tiny on purpose: the kernel payload has almost no spare bytes. The
+ * FAT32 lookup compares plain names in the root directory only, so a name
+ * containing '/' or '\\' simply never matches anything. */
+
+#define USER_FILE_SCAN 256u
+
+static struct fat32_entry executable_file_scan[USER_FILE_SCAN];
+
+static int tef_name_is_png(const char *name)
+{
+    uint32_t length = 0u;
+    while (name[length] != '\0') {
+        ++length;
+    }
+    if (length < 5u || length > TEF_FILE_NAME_MAX) {
+        return 0;
+    }
+    uint32_t tail = (uint32_t)(uint8_t)name[length - 4u] |
+                    (uint32_t)(uint8_t)name[length - 3u] << 8 |
+                    (uint32_t)(uint8_t)name[length - 2u] << 16 |
+                    (uint32_t)(uint8_t)name[length - 1u] << 24;
+    return (tail | 0x20202020u) == 0x676e702eu; /* ".png" */
+}
+
+/* Fills entries[] (user memory) with the PNG files of the root directory. */
+static uint32_t tef_file_list_syscall(uint32_t address, uint32_t maximum)
+{
+    uint32_t count = 0u;
+    uint32_t stored = 0u;
+    if (maximum == 0u || maximum > TEF_FILE_LIST_MAX ||
+        !user_range_valid(address,
+                          maximum * (uint32_t)sizeof(struct tef_file_entry)) ||
+        !fat32_list_page(fat32_root_cluster(), executable_file_scan,
+                         USER_FILE_SCAN, 0u, &count)) {
+        return 0u;
+    }
+    struct tef_file_entry *out = (struct tef_file_entry *)(uintptr_t)address;
+    for (uint32_t index = 0u; index < count && stored < maximum; ++index) {
+        const struct fat32_entry *entry = &executable_file_scan[index];
+        if ((entry->attributes & FAT32_ATTRIBUTE_DIRECTORY) != 0u ||
+            !tef_name_is_png(entry->name)) {
+            continue;
+        }
+        uint32_t position = 0u;
+        do {
+            out[stored].name[position] = entry->name[position];
+        } while (entry->name[position++] != '\0');
+        out[stored++].size = entry->size;
+    }
+    return stored;
+}
+
+/* Reads a PNG file of the root directory straight into the app's memory. */
+static uint32_t tef_file_read_syscall(uint32_t name_address,
+                                      uint32_t buffer, uint32_t capacity,
+                                      uint32_t size_address)
+{
+    char name[TEF_FILE_NAME_MAX + 1u];
+    struct fat32_entry entry;
+    uint32_t root = fat32_root_cluster();
+    if (!user_range_valid(buffer, capacity) ||
+        !user_range_valid(size_address, sizeof(uint32_t)) ||
+        !copy_user_string_limit(name, name_address, TEF_FILE_NAME_MAX) ||
+        !tef_name_is_png(name) || !fat32_find(root, name, &entry)) {
+        return 0u;
+    }
+    *(uint32_t *)(uintptr_t)size_address = entry.size;
+    if (entry.size > capacity) {
+        return 0u;
+    }
+    /* Same pattern as HTTP_GET: let timer/keyboard/mouse IRQs run during the
+     * (slow) disk read. */
+    uint32_t read_size = 0u;
+    __asm__ volatile ("sti" : : : "memory");
+    int success = fat32_read_file(root, name, (void *)(uintptr_t)buffer,
+                                  capacity, &read_size);
+    __asm__ volatile ("cli" : : : "memory");
+    return (uint32_t)success;
 }
 
 static void set_executable_diagnostic(uint32_t diagnostic,
@@ -250,6 +332,13 @@ uint32_t user_mode_handle_syscall(uint32_t number, uint32_t argument1,
             result.buttons = mouse.buttons;
             return (uint32_t)copy_to_user(argument1, &result,
                                            sizeof(result));
+        }
+        if (number == TEF_SYSCALL_FILE_LIST) {
+            return tef_file_list_syscall(argument1, argument2);
+        }
+        if (number == TEF_SYSCALL_FILE_READ) {
+            return tef_file_read_syscall(argument1, argument2, argument3,
+                                         argument4);
         }
         if (number == TEF_SYSCALL_HTTP_GET) {
             if (argument3 < 2u ||
@@ -578,17 +667,16 @@ int user_mode_self_test(void)
         console_write("Ring 3: executable loader self-test failed.\n");
         passed = 0;
     }
-    static const uint8_t multi_page_program[USER_PAGE_SIZE + 9u] = {
-        [0] = 0xe9u,
-        [1] = 0xfbu,
-        [2] = 0x0fu,
-        [USER_PAGE_SIZE] = 0xb8u,
-        [USER_PAGE_SIZE + 1u] = 0x02u,
-        [USER_PAGE_SIZE + 5u] = 0x31u,
-        [USER_PAGE_SIZE + 6u] = 0xdbu,
-        [USER_PAGE_SIZE + 7u] = 0xcdu,
-        [USER_PAGE_SIZE + 8u] = 0x80u,
-    };
+    /* In .bss (zeroed at boot) instead of a 4 KiB const array: the payload
+     * has to fit in 512 sectors. First page jumps to the second, which
+     * runs the same exit program as above. */
+    static uint8_t multi_page_program[USER_PAGE_SIZE + 9u];
+    multi_page_program[0] = 0xe9u;
+    multi_page_program[1] = 0xfbu;
+    multi_page_program[2] = 0x0fu;
+    for (uint32_t index = 0u; index < sizeof(exit_program); ++index) {
+        multi_page_program[USER_PAGE_SIZE + index] = exit_program[index];
+    }
     if (passed &&
         (!user_mode_execute(multi_page_program, sizeof(multi_page_program),
                             0u, &exit_code) ||

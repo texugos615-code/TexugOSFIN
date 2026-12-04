@@ -15,6 +15,7 @@
 #include "shell.h"
 #include "tef.h"
 #include "user_mode.h"
+#include "winvm_glue.h"
 
 #define COMMAND_BUFFER_SIZE 128u
 #define COMMAND_NAME_SIZE 16u
@@ -201,7 +202,7 @@ static void print_help(void)
     console_write("  version processes mouse devices\n");
     console_write("  date [YYYY-MM-DD] | time [HH:MM[:SS] | YYYY-MM-DD HH:MM[:SS]]\n");
     console_write("  desktop net dhcp dns ping texugo\n");
-    console_write("  run TEF_FILE\n");
+    console_write("  run TEF_FILE | EXE_FILE\n");
     console_write("  wifi scan | status | disconnect\n");
     console_write("  wifi connect INDEX|SSID\n");
 }
@@ -360,6 +361,10 @@ static void print_file(const char *name)
 
 static void run_tef_file(const char *filename)
 {
+    if (winvm_shell_try_run(current_directory, filename, filename)) {
+        return;
+    }
+
     uint32_t file_size = 0u;
     struct tef_executable executable;
     if (*filename == '\0' ||
